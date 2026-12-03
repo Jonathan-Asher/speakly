@@ -56,7 +56,7 @@ jobs:
         github.event_name == 'workflow_dispatch' ||
         needs.version.outputs.released == 'true'
       )
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.version.outputs.tag }}
