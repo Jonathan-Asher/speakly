@@ -97,8 +97,8 @@ impl MeetingService {
             let capture = CaptureService::spawn();
             let (tx, rx) = unbounded::<Vec<f32>>();
             match capture.start(tx, opts.mic_priority.clone()) {
-                Ok(rate) => {
-                    mic_state.lock().unwrap().1 = rate;
+                Ok(started) => {
+                    mic_state.lock().unwrap().1 = started.rate;
                     let collector = Arc::clone(&mic_state);
                     std::thread::Builder::new()
                         .name("speakly-meet-mic".into())

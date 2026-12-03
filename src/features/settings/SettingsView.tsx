@@ -118,7 +118,7 @@ export function SettingsView() {
         </Row>
       </Card>
 
-      <MicrophoneCard priority={general.mic_priority} />
+      <MicrophoneCard priority={general.mic_priority} second={general.second_mic ?? null} />
 
       <Card title="Permissions">
         <Row label="Microphone" hint="Required for dictation">

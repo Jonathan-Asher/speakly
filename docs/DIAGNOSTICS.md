@@ -101,6 +101,31 @@ a replacement device is either opened at that rate or converted to it, because
 changing rates halfway would make everything after the switch play back at the
 wrong speed.
 
+### The second microphone (Right ⌘)
+
+Settings → Microphone → Second microphone names a device to record from
+instead while Right ⌘ is held with a dictation hotkey, or pressed during a
+dictation. The dictation still starts on the usual microphone. The second one
+opens on a capture thread of its own and takes over once it is live, so the
+usual one records whatever is said while an iPhone spends its 1–3 seconds
+opening, and a phone that is out of reach (an open that hangs for tens of
+seconds, then fails) costs nothing but the switch.
+
+| Line | Means |
+|---|---|
+| `second microphone asked for — '<usual>' keeps recording while it opens` | Right ⌘ was seen; the open has started |
+| `recording from '<name>' at <n> Hz` (a second time) | the second device is being opened |
+| `second microphone '<name>' took over from '<usual>' after <n> ms` | the switch happened; the usual microphone is closed |
+| `second microphone could not be used (<reason>) after <n> ms — staying on '<usual>'` | the dictation finished on the usual microphone; `it is not connected` means the device was not in the system's list at all |
+| `second microphone finished opening after its dictation ended` | the key was released before the second microphone was ready; it is closed again straight away |
+| `Right ⌘ during a dictation, but no second microphone is set` | the key works, nothing is chosen in Settings |
+
+None of these lines appearing means Right ⌘ never reached Speakly: it needs
+the Accessibility permission, and it is not a microphone key when a profile's
+own hotkey uses Right ⌘ (Settings says so under the picker). The pill shows the
+switch too: a grey tag while the second microphone opens, its name once it
+records, and "… unavailable" when it could not be used.
+
 ## The recording indicator
 
 The pill is placed in Cocoa screen coordinates: points, one origin for all

@@ -48,11 +48,32 @@ impl Phase {
     }
 }
 
+/// Where a dictation's switch to the second microphone stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecondMic {
+    /// Asked for; the usual microphone keeps recording while it opens.
+    Opening,
+    /// Recording from it now.
+    Live,
+    /// It could not be used, for this reason; the dictation stays on the
+    /// usual microphone.
+    Failed(String),
+}
+
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     DictationState {
         phase: Phase,
         profile_id: String,
+    },
+    /// The microphone a dictation records from: sent as it starts, and again
+    /// as a switch to the second microphone progresses.
+    Microphone {
+        profile_id: String,
+        /// The device recording right now.
+        name: String,
+        /// `None` until a second microphone is asked for.
+        second: Option<SecondMic>,
     },
     /// Live transcript while dictating: `committed` never changes once
     /// emitted; `volatile` is the still-open window's best guess.

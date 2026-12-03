@@ -9,7 +9,9 @@
 //! - a shrinking combination stops a hold session, with a short deferral so a
 //!   grow racing its release event can't cause a spurious stop-and-paste;
 //! - toggle stops on a clean second tap;
-//! - Esc cancels the session.
+//! - Esc cancels the session;
+//! - Right ⌘ held with the hotkey, or pressed during the session, moves it to
+//!   the second microphone.
 //!
 //! Nothing here ever calls back into the global-shortcut plugin from inside
 //! its own handler — (un)registering Esc is deferred to the main thread from a
@@ -20,6 +22,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// While the profile editor's hotkey recorder is capturing, dictation keys
 /// must reach the webview instead of starting recordings.
 static CAPTURE_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Right ⌘ is down, as of the last modifier change the event tap saw. The
+/// press that starts a dictation and the key that picks its microphone arrive
+/// separately and in either order, so the key's state is kept for the start
+/// to read.
+static SECOND_MIC_KEY: AtomicBool = AtomicBool::new(false);
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -75,13 +83,59 @@ fn schedule_stop(app: &AppHandle) {
 fn start_async(app: &AppHandle, profile_id: &str) {
     let app = app.clone();
     let profile_id = profile_id.to_string();
+    // Read at the press: by the time the usual microphone is open, the key
+    // may be up again.
+    let second_at_press = SECOND_MIC_KEY.load(Ordering::Relaxed);
     std::thread::Builder::new()
         .name("speakly-start".into())
         .spawn(move || {
             let engine = engine(&app);
             crate::shortcuts::start_profile(&app, &engine, &profile_id);
+            // Right ⌘ was down with the hotkey. This runs once the usual
+            // microphone is recording, so the second one opens alongside it.
+            // Checked again here too: pressed together with the hotkey, Right
+            // ⌘ can land between this thread being spawned and the dictation
+            // counting as started, where `second_mic_key_pressed` misses it.
+            if second_at_press || SECOND_MIC_KEY.load(Ordering::Relaxed) {
+                use_second_mic(&app, &engine);
+            }
         })
         .expect("spawn dictation start");
+}
+
+/// Record whether Right ⌘ is down. The event tap reports it from every
+/// modifier change, each of which carries the whole modifier state, so a key
+/// release missed while the tap was briefly off cannot leave it stuck down.
+pub fn note_second_mic_key(down: bool) {
+    SECOND_MIC_KEY.store(down, Ordering::Relaxed);
+}
+
+/// Right ⌘ went down: a dictation already running, or starting, moves to the
+/// second microphone.
+pub fn second_mic_key_pressed(app: &AppHandle) {
+    if CAPTURE_MODE.load(Ordering::Relaxed) {
+        return;
+    }
+    let engine = engine(app);
+    if engine.dictation.is_active() {
+        use_second_mic(app, &engine);
+    }
+}
+
+/// Move the running (or starting) dictation to the second microphone, when
+/// one is set. Never blocks: the open happens on the engine's own thread.
+fn use_second_mic(app: &AppHandle, engine: &Engine) {
+    // Read and released before entering the engine, which emits events whose
+    // handlers read settings too.
+    let second = {
+        let state = app.state::<crate::settings::SettingsState>();
+        let settings = state.0.lock().unwrap();
+        settings.general.second_mic.as_ref().map(|m| m.id.clone())
+    };
+    match second {
+        Some(id) => engine.dictation.use_second_mic(vec![id]),
+        None => tracing::info!("Right ⌘ during a dictation, but no second microphone is set"),
+    }
 }
 
 /// Mode of a profile, read fresh from settings.

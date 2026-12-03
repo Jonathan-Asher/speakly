@@ -860,12 +860,20 @@ pub fn set_hotkey_capture(app: AppHandle, active: bool) {
 
 /// Everything the microphone picker needs: the connected inputs, the user's
 /// priority order, and what macOS itself currently calls the default — so
-/// "System default" can name the device instead of leaving it a guess.
+/// "System default" can name the device instead of leaving it a guess. Also
+/// the profile, if any, whose hotkey already uses Right ⌘, which stops that
+/// key from switching to the second microphone.
 #[tauri::command]
 pub fn list_audio_devices(state: State<'_, SettingsState>) -> Value {
     use speakly_engine::audio::capture;
 
-    let priority = state.0.lock().unwrap().general.mic_priority.clone();
+    let (priority, right_command_owner) = {
+        let settings = state.0.lock().unwrap();
+        (
+            settings.general.mic_priority.clone(),
+            crate::modifier_tap::second_mic_key_owner(&settings.profiles).map(|p| p.name.clone()),
+        )
+    };
     let default = capture::default_input_device();
     let devices: Vec<Value> = capture::input_devices()
         .into_iter()
@@ -875,5 +883,6 @@ pub fn list_audio_devices(state: State<'_, SettingsState>) -> Value {
         "devices": devices,
         "priority": priority,
         "systemDefault": default.map(|d| json!({ "id": d.id, "name": d.name })),
+        "rightCommandOwner": right_command_owner,
     })
 }

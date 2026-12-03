@@ -26,6 +26,10 @@ static GENERATION: AtomicU32 = AtomicU32::new(0);
 /// the pill went out before its replacement existed.
 static LAST_STATE: Mutex<Option<(String, String)>> = Mutex::new(None);
 
+/// The last microphone report sent to the UI, carried over the same way, so a
+/// rebuilt pill still shows the switch to the second microphone.
+static LAST_MIC: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+
 fn label() -> String {
     match GENERATION.load(Ordering::Relaxed) {
         0 => HUD_LABEL.to_string(),
@@ -42,16 +46,24 @@ pub fn note_state(phase: &str, profile_id: &str) {
     *LAST_STATE.lock().unwrap() = Some((phase.to_string(), profile_id.to_string()));
 }
 
+/// Record a microphone report as it goes out to the UI; see `LAST_MIC`.
+pub fn note_mic(report: &serde_json::Value) {
+    *LAST_MIC.lock().unwrap() = Some(report.clone());
+}
+
 pub fn ensure(app: &AppHandle) -> tauri::Result<()> {
     let label = label();
     if app.get_webview_window(&label).is_some() {
         return Ok(());
     }
+    let mic = LAST_MIC.lock().unwrap().clone();
     let seed = LAST_STATE
         .lock()
         .unwrap()
         .as_ref()
-        .map(|(phase, profile_id)| serde_json::json!({ "phase": phase, "profileId": profile_id }))
+        .map(|(phase, profile_id)| {
+            serde_json::json!({ "phase": phase, "profileId": profile_id, "mic": mic })
+        })
         .unwrap_or(serde_json::Value::Null);
     let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("hud.html".into()))
         .title("Speakly")

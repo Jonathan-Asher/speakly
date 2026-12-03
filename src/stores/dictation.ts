@@ -1,10 +1,12 @@
 import { create } from "zustand";
 import {
   onDictationFinal,
+  onDictationMic,
   onDictationPartial,
   onDictationState,
   onEngineWarning,
   type DictationFinalEvent,
+  type DictationMicEvent,
   type DictationPartialEvent,
   type DictationPhase,
 } from "../ipc/events";
@@ -16,6 +18,8 @@ interface DictationStore {
   partial: DictationPartialEvent | null;
   last: DictationFinalEvent | null;
   warning: string | null;
+  /** Microphone of the current dictation; every start reports a fresh one. */
+  mic: DictationMicEvent | null;
 }
 
 export const useDictationStore = create<DictationStore>(() => ({
@@ -24,6 +28,7 @@ export const useDictationStore = create<DictationStore>(() => ({
   partial: null,
   last: null,
   warning: null,
+  mic: null,
 }));
 
 let attached = false;
@@ -42,6 +47,9 @@ export function attachDictationEvents() {
   });
   void onDictationPartial((e) => {
     useDictationStore.setState({ partial: e });
+  });
+  void onDictationMic((e) => {
+    useDictationStore.setState({ mic: e });
   });
   void onDictationFinal((e) => {
     useDictationStore.setState({ last: e, partial: null });

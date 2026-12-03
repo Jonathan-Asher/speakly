@@ -2,20 +2,27 @@
 //! mono audio, stream live partial transcripts while speaking, and on key-up
 //! decode only the uncommitted tail. The app layer owns what happens to the
 //! text (translate, paste, persist).
+//!
+//! A dictation can move to a second microphone part-way through (Right ⌘ held
+//! with the hotkey). It always starts on the usual microphone — instantly, as
+//! ever — and the second one opens alongside, taking over the moment it is
+//! live. That ordering is the point: an iPhone over Continuity takes seconds
+//! to open, and tens of seconds to fail when the phone is out of reach, and
+//! neither may cost the user the start of a sentence or the dictation itself.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::unbounded;
+use crossbeam_channel::{unbounded, Receiver};
 
-use crate::audio::capture::CaptureService;
+use crate::audio::capture::{self, CaptureService, Mic, Request};
 use crate::audio::resample::resample_to_16k;
 use crate::stt::session::SessionState;
 use crate::stt::{scaled_audio_ctx, DecodeRequest, SttService};
 use crate::vad::{speech_bounds, SileroVad, VadEngine};
-use crate::{EngineEvent, EventSink, Phase};
+use crate::{EngineEvent, EventSink, Phase, SecondMic};
 
 /// Everything the engine needs to run one dictation, resolved by the app layer
 /// from the active profile + settings.
@@ -49,6 +56,9 @@ struct SessionShared {
 }
 
 struct Active {
+    /// Tells this session from the next, so a second microphone that finishes
+    /// opening after its dictation ended knows not to take over.
+    id: u64,
     spec: Arc<Mutex<DictationSpec>>,
     buffer: Arc<Mutex<Vec<f32>>>,
     sample_rate: u32,
@@ -56,6 +66,13 @@ struct Active {
     ticker_stop: Arc<AtomicBool>,
     shared: Arc<Mutex<SessionShared>>,
     ticker: Option<JoinHandle<()>>,
+    /// The device recording right now, for the events that name it.
+    mic: String,
+    /// The usual microphone's audio counts while this is set. It clears the
+    /// moment a second microphone takes over.
+    usual_open: Arc<AtomicBool>,
+    /// A second microphone was asked for. Once per dictation.
+    second_asked: bool,
 }
 
 /// What arrived while a session's microphone was still opening, to be applied
@@ -66,6 +83,8 @@ struct Active {
 struct Pending {
     retarget: Option<DictationSpec>,
     end: Option<End>,
+    /// Second microphone asked for before the usual one was open.
+    second: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,10 +104,16 @@ impl Pending {
 }
 
 pub struct DictationEngine {
-    capture: CaptureService,
+    capture: Arc<dyn Mic>,
+    /// The second microphone opens on a capture thread of its own, so however
+    /// long it takes the usual one stays free to record — and to start the
+    /// next dictation.
+    second: Arc<dyn Mic>,
     stt: SttService,
     sink: Arc<dyn EventSink>,
-    active: Mutex<Option<Active>>,
+    /// Shared with the thread waiting on a second microphone, which checks the
+    /// session again under this lock before letting it take over.
+    active: Arc<Mutex<Option<Active>>>,
     /// Profile of a session whose microphone is still opening. `active` is
     /// still `None` then, but a session is on its way and every caller must
     /// treat it as one.
@@ -96,17 +121,34 @@ pub struct DictationEngine {
     /// Lock order is `active` → `starting` → `pending`; never the reverse.
     starting: Mutex<Option<String>>,
     pending: Mutex<Pending>,
+    next_id: AtomicU64,
 }
 
 impl DictationEngine {
     pub fn new(stt: SttService, sink: Arc<dyn EventSink>) -> Self {
-        Self {
-            capture: CaptureService::spawn(),
+        Self::with_mics(
+            Arc::new(CaptureService::spawn()),
+            Arc::new(CaptureService::spawn()),
             stt,
             sink,
-            active: Mutex::new(None),
+        )
+    }
+
+    fn with_mics(
+        capture: Arc<dyn Mic>,
+        second: Arc<dyn Mic>,
+        stt: SttService,
+        sink: Arc<dyn EventSink>,
+    ) -> Self {
+        Self {
+            capture,
+            second,
+            stt,
+            sink,
+            active: Arc::new(Mutex::new(None)),
             starting: Mutex::new(None),
             pending: Mutex::new(Pending::default()),
+            next_id: AtomicU64::new(0),
         }
     }
 
@@ -183,8 +225,13 @@ impl DictationEngine {
         }
 
         let (tx, rx) = unbounded::<Vec<f32>>();
-        let sample_rate = match self.capture.start(tx, spec.mic_priority.clone()) {
-            Ok(rate) => rate,
+        let opened = capture::open(
+            &*self.capture,
+            tx,
+            Request::usual(spec.mic_priority.clone()),
+        );
+        let opened = match opened {
+            Ok(opened) => opened,
             Err(e) => {
                 *self.starting.lock().unwrap() = None;
                 let message = if e.contains("no input device") {
@@ -207,17 +254,10 @@ impl DictationEngine {
             }
         };
 
+        let sample_rate = opened.rate;
         let buffer = Arc::new(Mutex::new(Vec::<f32>::new()));
-        let collector_buf = Arc::clone(&buffer);
-        std::thread::Builder::new()
-            .name("speakly-collect".into())
-            .spawn(move || {
-                // Ends when capture stops and the stream (with its sender) drops.
-                while let Ok(chunk) = rx.recv() {
-                    collector_buf.lock().unwrap().extend_from_slice(&chunk);
-                }
-            })
-            .expect("spawn collector");
+        let usual_open = Arc::new(AtomicBool::new(true));
+        spawn_collector(rx, Arc::clone(&buffer), Arc::clone(&usual_open));
 
         let ticker_stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(SessionShared {
@@ -239,12 +279,19 @@ impl DictationEngine {
                 .expect("spawn partial ticker")
         };
 
+        let profile_id = spec.lock().unwrap().profile_id.clone();
         self.sink.emit(EngineEvent::DictationState {
             phase: Phase::Listening,
-            profile_id: spec.lock().unwrap().profile_id.clone(),
+            profile_id: profile_id.clone(),
+        });
+        self.sink.emit(EngineEvent::Microphone {
+            profile_id,
+            name: opened.name.clone(),
+            second: None,
         });
         // Re-acquire only now that the device is open and everything is built.
         *self.active.lock().unwrap() = Some(Active {
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
             spec,
             buffer,
             sample_rate,
@@ -252,6 +299,9 @@ impl DictationEngine {
             ticker_stop,
             shared,
             ticker: Some(ticker),
+            mic: opened.name,
+            usual_open,
+            second_asked: false,
         });
         *self.starting.lock().unwrap() = None;
 
@@ -264,8 +314,138 @@ impl DictationEngine {
         match pending.end {
             Some(End::Stop) => self.stop(),
             Some(End::Cancel) => self.cancel(),
-            None => {}
+            // Not worth opening a second microphone for a dictation that is
+            // already over.
+            None => {
+                if let Some(priority) = pending.second {
+                    self.use_second_mic(priority);
+                }
+            }
         }
+    }
+
+    /// Move the dictation to the first connected microphone in `priority`.
+    ///
+    /// The usual microphone keeps recording while the second one opens and
+    /// stops the moment it takes over, so nothing said in between is lost. If
+    /// the second cannot be used, the dictation simply stays where it is.
+    /// Asked for before the usual microphone is open, it waits for it; asked
+    /// for twice, it opens once.
+    pub fn use_second_mic(&self, priority: Vec<String>) {
+        let mut guard = self.active.lock().unwrap();
+        let Some(session) = guard.as_mut() else {
+            drop(guard);
+            if self.starting.lock().unwrap().is_some() {
+                self.pending.lock().unwrap().second = Some(priority);
+            }
+            return;
+        };
+        if session.second_asked {
+            return;
+        }
+        session.second_asked = true;
+
+        let (tx, rx) = unbounded::<Vec<f32>>();
+        let second_open = Arc::new(AtomicBool::new(false));
+        spawn_collector(rx, Arc::clone(&session.buffer), Arc::clone(&second_open));
+        let (profile_id, usual) = {
+            let spec = session.spec.lock().unwrap();
+            (spec.profile_id.clone(), spec.mic_priority.clone())
+        };
+        // Queued while holding `active`: `stop` and `cancel` take that lock
+        // before queuing their own stop for the second microphone, so it always
+        // lands after this open, and closes it even if the dictation ends first.
+        let reply = self
+            .second
+            .request(tx, Request::second(priority, usual, session.sample_rate));
+        let id = session.id;
+        let usual_name = session.mic.clone();
+        drop(guard);
+
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(e) => {
+                self.sink.emit(EngineEvent::Microphone {
+                    profile_id,
+                    name: usual_name,
+                    second: Some(SecondMic::Failed(e)),
+                });
+                return;
+            }
+        };
+        tracing::info!(
+            "second microphone asked for — '{usual_name}' keeps recording while it opens"
+        );
+        self.sink.emit(EngineEvent::Microphone {
+            profile_id,
+            name: usual_name,
+            second: Some(SecondMic::Opening),
+        });
+
+        let active = Arc::clone(&self.active);
+        let capture = Arc::clone(&self.capture);
+        let sink = Arc::clone(&self.sink);
+        let asked = Instant::now();
+        std::thread::Builder::new()
+            .name("speakly-second-mic".into())
+            .spawn(move || {
+                let outcome = reply
+                    .recv()
+                    .unwrap_or_else(|_| Err("capture thread gone".into()));
+                let mut guard = active.lock().unwrap();
+                let Some(session) = guard.as_mut().filter(|a| a.id == id) else {
+                    // The dictation ended first. The stop it queued runs right
+                    // after this open and closes the microphone again.
+                    tracing::info!("second microphone finished opening after its dictation ended");
+                    return;
+                };
+                let profile_id = session.spec.lock().unwrap().profile_id.clone();
+                let event = match outcome {
+                    Ok(opened) => {
+                        session.usual_open.store(false, Ordering::SeqCst);
+                        second_open.store(true, Ordering::SeqCst);
+                        capture.stop();
+                        tracing::info!(
+                            "second microphone '{}' took over from '{}' after {} ms",
+                            opened.name,
+                            session.mic,
+                            asked.elapsed().as_millis()
+                        );
+                        session.mic = opened.name.clone();
+                        EngineEvent::Microphone {
+                            profile_id,
+                            name: opened.name,
+                            second: Some(SecondMic::Live),
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "second microphone could not be used ({e}) after {} ms — staying on '{}'",
+                            asked.elapsed().as_millis(),
+                            session.mic
+                        );
+                        EngineEvent::Microphone {
+                            profile_id,
+                            name: session.mic.clone(),
+                            second: Some(SecondMic::Failed(e)),
+                        }
+                    }
+                };
+                drop(guard);
+                sink.emit(event);
+            })
+            .expect("spawn second microphone");
+    }
+
+    /// The audio recorded so far in the running dictation.
+    #[cfg(test)]
+    fn recorded(&self) -> Vec<f32> {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| a.buffer.lock().unwrap().clone())
+            .unwrap_or_default()
     }
 
     /// Key-up: stop capture and transcribe on a worker thread. Emits
@@ -276,6 +456,9 @@ impl DictationEngine {
             return;
         };
         self.capture.stop();
+        if active.second_asked {
+            self.second.stop();
+        }
         signal_ticker(&active);
 
         let sink = Arc::clone(&self.sink);
@@ -292,6 +475,9 @@ impl DictationEngine {
             return;
         };
         self.capture.stop();
+        if active.second_asked {
+            self.second.stop();
+        }
         signal_ticker(&active);
         self.sink.emit(EngineEvent::DictationState {
             phase: Phase::Cancelled,
@@ -309,6 +495,21 @@ impl DictationEngine {
         }
         self.pending.lock().unwrap().record_end(end);
     }
+}
+
+/// Add a capture's chunks to the recording while `open` is set. Ends when the
+/// capture stops and its stream, with the sender, drops.
+fn spawn_collector(rx: Receiver<Vec<f32>>, buffer: Arc<Mutex<Vec<f32>>>, open: Arc<AtomicBool>) {
+    std::thread::Builder::new()
+        .name("speakly-collect".into())
+        .spawn(move || {
+            while let Ok(chunk) = rx.recv() {
+                if open.load(Ordering::SeqCst) {
+                    buffer.lock().unwrap().extend_from_slice(&chunk);
+                }
+            }
+        })
+        .expect("spawn collector");
 }
 
 /// Flag the in-queue partial as superseded and tell the ticker to wind down.
@@ -626,5 +827,403 @@ mod tests {
         pending.record_end(End::Cancel);
         pending.record_end(End::Stop);
         assert_eq!(pending.end, Some(End::Cancel));
+    }
+}
+
+/// The switch to a second microphone, driven against capture threads that have
+/// no microphone behind them: each opens after a set delay (or fails), then
+/// feeds chunks of one fixed value, so the recording shows whose audio got in.
+#[cfg(test)]
+mod second_mic_tests {
+    use super::*;
+    use crate::audio::capture::Started;
+    use crossbeam_channel::{bounded, Sender};
+
+    enum FakeCmd {
+        Start {
+            out: Sender<Vec<f32>>,
+            reply: Sender<Result<Started, String>>,
+        },
+        Stop,
+    }
+
+    /// A stand-in capture thread. Like the real one it runs commands in the
+    /// order they were queued, so a stop sent during a slow open waits for it.
+    struct FakeMic {
+        cmd: Sender<FakeCmd>,
+        opens: Arc<AtomicU64>,
+        /// Stops that closed a live microphone.
+        closes: Arc<AtomicU64>,
+        feeding: Arc<AtomicBool>,
+    }
+
+    impl FakeMic {
+        fn new(name: &'static str, level: f32, delay_ms: u64, fails: bool) -> Arc<Self> {
+            let (cmd, commands) = unbounded::<FakeCmd>();
+            let opens = Arc::new(AtomicU64::new(0));
+            let closes = Arc::new(AtomicU64::new(0));
+            let feeding = Arc::new(AtomicBool::new(false));
+            let (thread_opens, thread_closes, thread_feeding) = (
+                Arc::clone(&opens),
+                Arc::clone(&closes),
+                Arc::clone(&feeding),
+            );
+            std::thread::spawn(move || {
+                // The live feeder's stop flag, like the real thread's stream.
+                let mut live: Option<Arc<AtomicBool>> = None;
+                while let Ok(cmd) = commands.recv() {
+                    match cmd {
+                        FakeCmd::Start { out, reply } => {
+                            thread_opens.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                            if let Some(stop) = live.take() {
+                                stop.store(true, Ordering::SeqCst);
+                            }
+                            if fails {
+                                thread_feeding.store(false, Ordering::SeqCst);
+                                let _ = reply.send(Err("it is not connected".into()));
+                                continue;
+                            }
+                            let stop = Arc::new(AtomicBool::new(false));
+                            let feeder_stop = Arc::clone(&stop);
+                            std::thread::spawn(move || {
+                                while !feeder_stop.load(Ordering::SeqCst) {
+                                    if out.send(vec![level; 16]).is_err() {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                            });
+                            live = Some(stop);
+                            thread_feeding.store(true, Ordering::SeqCst);
+                            let _ = reply.send(Ok(Started {
+                                rate: 16_000,
+                                name: name.into(),
+                            }));
+                        }
+                        FakeCmd::Stop => {
+                            if let Some(stop) = live.take() {
+                                stop.store(true, Ordering::SeqCst);
+                                thread_closes.fetch_add(1, Ordering::SeqCst);
+                            }
+                            thread_feeding.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+            Arc::new(Self {
+                cmd,
+                opens,
+                closes,
+                feeding,
+            })
+        }
+
+        fn opens(&self) -> u64 {
+            self.opens.load(Ordering::SeqCst)
+        }
+
+        fn closes(&self) -> u64 {
+            self.closes.load(Ordering::SeqCst)
+        }
+
+        fn feeding(&self) -> bool {
+            self.feeding.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Mic for FakeMic {
+        fn request(
+            &self,
+            out: Sender<Vec<f32>>,
+            _request: Request,
+        ) -> Result<Receiver<Result<Started, String>>, String> {
+            let (reply, outcome) = bounded(1);
+            self.cmd
+                .send(FakeCmd::Start { out, reply })
+                .map_err(|_| "capture thread gone".to_string())?;
+            Ok(outcome)
+        }
+
+        fn stop(&self) {
+            let _ = self.cmd.send(FakeCmd::Stop);
+        }
+    }
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<EngineEvent>>);
+
+    impl EventSink for Events {
+        fn emit(&self, event: EngineEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    impl Events {
+        /// Every second-microphone state reported, in order, with the device
+        /// named alongside it.
+        fn second(&self) -> Vec<(String, SecondMic)> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match e {
+                    EngineEvent::Microphone {
+                        name,
+                        second: Some(state),
+                        ..
+                    } => Some((name.clone(), state.clone())),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn states(&self) -> Vec<SecondMic> {
+            self.second().into_iter().map(|(_, state)| state).collect()
+        }
+    }
+
+    const USUAL: &str = "MacBook Pro Microphone";
+    const PHONE: &str = "Jonathan’s iPhone Microphone";
+
+    fn engine(
+        usual: &Arc<FakeMic>,
+        second: &Arc<FakeMic>,
+        events: &Arc<Events>,
+    ) -> Arc<DictationEngine> {
+        Arc::new(DictationEngine::with_mics(
+            Arc::clone(usual) as Arc<dyn Mic>,
+            Arc::clone(second) as Arc<dyn Mic>,
+            SttService::spawn(),
+            Arc::clone(events) as Arc<dyn EventSink>,
+        ))
+    }
+
+    fn spec() -> DictationSpec {
+        DictationSpec {
+            profile_id: "he".into(),
+            language: "he".into(),
+            model_id: "none".into(),
+            model_path: String::new(),
+            scale_audio_ctx: false,
+            mic_priority: vec!["builtin".into()],
+            vad_model_path: None,
+        }
+    }
+
+    fn phone() -> Vec<String> {
+        vec!["phone".into()]
+    }
+
+    fn sleep(ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            sleep(5);
+        }
+    }
+
+    /// The recording as the run of sources it came from: [1.0, 2.0] is the
+    /// usual microphone followed by the second, never interleaved.
+    fn sources(recording: &[f32]) -> Vec<f32> {
+        let mut runs: Vec<f32> = Vec::new();
+        for &sample in recording {
+            if runs.last() != Some(&sample) {
+                runs.push(sample);
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn the_second_microphone_takes_over_and_nothing_is_lost() {
+        let usual = FakeMic::new(USUAL, 1.0, 0, false);
+        let second = FakeMic::new(PHONE, 2.0, 150, false);
+        let events = Arc::new(Events::default());
+        let engine = engine(&usual, &second, &events);
+
+        engine.start(spec());
+        sleep(30);
+        engine.use_second_mic(phone());
+        // The usual microphone keeps recording while the second one opens.
+        sleep(60);
+        assert_eq!(sources(&engine.recorded()), vec![1.0]);
+        assert_eq!(events.states(), vec![SecondMic::Opening]);
+
+        wait_until("the second microphone takes over", || {
+            events.states() == vec![SecondMic::Opening, SecondMic::Live]
+        });
+        assert_eq!(
+            events.second()[1].0,
+            PHONE,
+            "the event names the device now recording"
+        );
+        wait_until("its audio arrives", || {
+            sources(&engine.recorded()) == vec![1.0, 2.0]
+        });
+        wait_until("the usual microphone closes", || !usual.feeding());
+        sleep(40);
+        assert_eq!(
+            sources(&engine.recorded()),
+            vec![1.0, 2.0],
+            "nothing from the usual microphone after the handover"
+        );
+
+        engine.cancel();
+        wait_until("the second microphone closes with the dictation", || {
+            !second.feeding()
+        });
+    }
+
+    #[test]
+    fn a_second_microphone_that_cannot_open_leaves_the_dictation_alone() {
+        let usual = FakeMic::new(USUAL, 1.0, 0, false);
+        let second = FakeMic::new(PHONE, 2.0, 50, true);
+        let events = Arc::new(Events::default());
+        let engine = engine(&usual, &second, &events);
+
+        engine.start(spec());
+        engine.use_second_mic(phone());
+        wait_until("the failure is reported", || events.states().len() == 2);
+        let reported = events.second();
+        assert_eq!(reported[0], (USUAL.into(), SecondMic::Opening));
+        assert_eq!(
+            reported[1],
+            (
+                USUAL.into(),
+                SecondMic::Failed("it is not connected".into())
+            ),
+            "the dictation is still on the usual microphone, and says why"
+        );
+
+        let before = engine.recorded().len();
+        sleep(40);
+        let recording = engine.recorded();
+        assert!(
+            recording.len() > before,
+            "the usual microphone kept recording"
+        );
+        assert_eq!(sources(&recording), vec![1.0]);
+        assert!(usual.feeding());
+        engine.cancel();
+    }
+
+    #[test]
+    fn asking_again_opens_the_second_microphone_once() {
+        let usual = FakeMic::new(USUAL, 1.0, 0, false);
+        let second = FakeMic::new(PHONE, 2.0, 50, false);
+        let events = Arc::new(Events::default());
+        let engine = engine(&usual, &second, &events);
+
+        engine.start(spec());
+        engine.use_second_mic(phone());
+        engine.use_second_mic(phone());
+        wait_until("the second microphone takes over", || {
+            events.states().contains(&SecondMic::Live)
+        });
+        engine.use_second_mic(phone());
+        sleep(80);
+        assert_eq!(second.opens(), 1);
+        assert_eq!(events.states(), vec![SecondMic::Opening, SecondMic::Live]);
+        engine.cancel();
+    }
+
+    #[test]
+    fn a_dictation_that_ends_while_the_second_microphone_opens_closes_it() {
+        let usual = FakeMic::new(USUAL, 1.0, 0, false);
+        let second = FakeMic::new(PHONE, 2.0, 200, false);
+        let events = Arc::new(Events::default());
+        let engine = engine(&usual, &second, &events);
+
+        engine.start(spec());
+        engine.use_second_mic(phone());
+        sleep(30);
+        engine.cancel();
+        // The stop queued by cancel runs once the slow open finishes, and
+        // closes the microphone it opened.
+        wait_until("the late open is closed again", || second.closes() == 1);
+        assert!(!second.feeding());
+        sleep(50);
+        assert_eq!(
+            events.states(),
+            vec![SecondMic::Opening],
+            "a dictation that is over never switches"
+        );
+        assert!(!usual.feeding());
+    }
+
+    #[test]
+    fn asking_before_the_usual_microphone_is_open_switches_once_it_is() {
+        let usual = FakeMic::new(USUAL, 1.0, 100, false);
+        let second = FakeMic::new(PHONE, 2.0, 50, false);
+        let events = Arc::new(Events::default());
+        let engine = engine(&usual, &second, &events);
+
+        let starter = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || engine.start(spec()))
+        };
+        wait_until("the dictation is starting", || engine.is_active());
+        engine.use_second_mic(phone());
+        assert_eq!(
+            second.opens(),
+            0,
+            "nothing opens before the usual microphone"
+        );
+        starter.join().unwrap();
+
+        wait_until("the second microphone takes over", || {
+            events.states() == vec![SecondMic::Opening, SecondMic::Live]
+        });
+        wait_until("its audio arrives", || {
+            sources(&engine.recorded()) == vec![1.0, 2.0]
+        });
+        engine.cancel();
+    }
+
+    #[test]
+    fn a_late_second_microphone_leaves_the_next_dictation_alone() {
+        let usual = FakeMic::new(USUAL, 1.0, 0, false);
+        // Slow enough that the first dictation is over before it opens.
+        let second = FakeMic::new(PHONE, 2.0, 250, false);
+        let events = Arc::new(Events::default());
+        let engine = engine(&usual, &second, &events);
+
+        engine.start(spec());
+        engine.use_second_mic(phone());
+        sleep(30);
+        engine.cancel();
+
+        engine.start(spec());
+        sleep(20);
+        engine.use_second_mic(phone());
+        // The first dictation's open completes around 250 ms and must not
+        // switch this one; this one's own open is queued behind it.
+        sleep(350);
+        assert_eq!(sources(&engine.recorded()), vec![1.0]);
+        assert!(
+            usual.feeding(),
+            "the usual microphone still records this dictation"
+        );
+        assert_eq!(
+            events.states(),
+            vec![SecondMic::Opening, SecondMic::Opening]
+        );
+
+        wait_until("this dictation's second microphone takes over", || {
+            events.states().last() == Some(&SecondMic::Live)
+        });
+        wait_until("its audio arrives", || {
+            sources(&engine.recorded()) == vec![1.0, 2.0]
+        });
+        assert_eq!(second.opens(), 2);
+        engine.cancel();
+        wait_until("everything closes", || {
+            !second.feeding() && !usual.feeding()
+        });
     }
 }

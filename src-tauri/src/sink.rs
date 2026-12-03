@@ -3,7 +3,7 @@
 //! app-side half of dictation (paste) when a transcript is ready.
 
 use serde_json::json;
-use speakly_engine::{EngineEvent, EventSink, Phase};
+use speakly_engine::{EngineEvent, EventSink, Phase, SecondMic};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::paste::{paste_text, PasteOutcome};
@@ -91,6 +91,34 @@ impl EventSink for AppSink {
                 } else if phase == Phase::Cancelled {
                     schedule_idle(&self.app, profile_id, 900);
                 }
+            }
+            EngineEvent::Microphone {
+                profile_id,
+                name,
+                second,
+            } => {
+                // The second microphone's own name, for the pill to show while
+                // it is still opening or once it turned out unreachable.
+                let wanted = {
+                    let state = self.app.state::<SettingsState>();
+                    let settings = state.0.lock().unwrap();
+                    settings.general.second_mic.as_ref().map(|m| m.name.clone())
+                };
+                let (state, reason) = match second {
+                    None => (None, None),
+                    Some(SecondMic::Opening) => (Some("opening"), None),
+                    Some(SecondMic::Live) => (Some("live"), None),
+                    Some(SecondMic::Failed(reason)) => (Some("failed"), Some(reason)),
+                };
+                let payload = json!({
+                    "profileId": profile_id,
+                    "name": name,
+                    "second": state,
+                    "reason": reason,
+                    "wanted": wanted,
+                });
+                hud::note_mic(&payload);
+                let _ = self.app.emit("dictation://mic", payload);
             }
             EngineEvent::DictationPartial {
                 profile_id,

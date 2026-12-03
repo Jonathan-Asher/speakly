@@ -27,6 +27,9 @@ use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
 const CHORD_WINDOW: Duration = Duration::from_millis(150);
 /// kVK_Escape — cancels a running dictation from anywhere.
 const KEYCODE_ESCAPE: u16 = 53;
+/// Right ⌘: held with a dictation hotkey, or pressed during a dictation, it
+/// moves the dictation to the second microphone.
+const SECOND_MIC_KEY: u16 = 54;
 
 /// Supported bare-modifier hotkey specs → macOS virtual keycode.
 const BARE_SPECS: &[(&str, u16)] = &[
@@ -173,6 +176,15 @@ fn combo_table(profiles: &[Profile]) -> Vec<(CGEventFlags, u16, String)> {
         .collect()
 }
 
+/// The profile whose hotkey already uses Right ⌘, if any. That profile owns
+/// the key, so it does not also pick the microphone.
+pub fn second_mic_key_owner(profiles: &[Profile]) -> Option<&Profile> {
+    profiles.iter().find(|p| {
+        parse_bare(&p.hotkey) == Some(SECOND_MIC_KEY)
+            || parse_sided(&p.hotkey).is_some_and(|(modifier, _)| modifier == SECOND_MIC_KEY)
+    })
+}
+
 /// Side-specific combinations as (modifier keycode, key keycode, profile id).
 fn sided_table(profiles: &[Profile]) -> Vec<(u16, u16, String)> {
     profiles
@@ -247,10 +259,11 @@ pub fn sync(app: &AppHandle, engine: Arc<Engine>, profiles: &[Profile]) {
     drop(guard);
 
     let combos = combo_table(profiles);
+    let second_mic_key = second_mic_key_owner(profiles).is_none();
     let app = app.clone();
     std::thread::Builder::new()
         .name("speakly-modtap".into())
-        .spawn(move || tap_thread(app, engine, map, combos, sided, stop))
+        .spawn(move || tap_thread(app, engine, map, combos, sided, second_mic_key, stop))
         .expect("spawn modifier tap thread");
 }
 
@@ -260,10 +273,11 @@ fn tap_thread(
     map: Vec<(u16, String)>,
     combos: Vec<(CGEventFlags, u16, String)>,
     sided: Vec<(u16, u16, String)>,
+    second_mic_key: bool,
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Relaxed) {
-        let restart = run_tap(&app, &engine, &map, &combos, &sided, &stop);
+        let restart = run_tap(&app, &engine, &map, &combos, &sided, second_mic_key, &stop);
         if !restart {
             return;
         }
@@ -280,6 +294,7 @@ fn run_tap(
     map: &[(u16, String)],
     combos: &[(CGEventFlags, u16, String)],
     sided: &[(u16, u16, String)],
+    second_mic_key: bool,
     stop: &Arc<AtomicBool>,
 ) -> bool {
     let app = app.clone();
@@ -319,15 +334,30 @@ fn run_tap(
                 CGEventType::FlagsChanged => {
                     let keycode =
                         event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+                    let flags = event.get_flags();
                     // Device-dependent bit: distinguishes left from right, and
                     // keeps the two Option keys from confusing each other.
-                    let down = modifier_is_down(keycode, event.get_flags());
+                    let down = modifier_is_down(keycode, flags);
                     {
                         let mut h = cb_held.lock().unwrap();
                         if down {
                             h.insert(keycode);
                         } else {
                             h.remove(&keycode);
+                        }
+                    }
+                    if second_mic_key {
+                        // Read off every modifier change — the one that starts
+                        // a dictation included, before it starts.
+                        let second = modifier_is_down(SECOND_MIC_KEY, flags);
+                        crate::input::note_second_mic_key(second);
+                        // Not a hotkey of its own: it only picks the
+                        // microphone, and passes through to other apps.
+                        if keycode == SECOND_MIC_KEY {
+                            if second {
+                                crate::input::second_mic_key_pressed(&cb_app);
+                            }
+                            return CallbackResult::Keep;
                         }
                     }
                     let Some((_, profile_id)) = map.iter().find(|(c, _)| *c == keycode) else {
@@ -563,6 +593,54 @@ mod tests {
             61,
             CGEventFlags::from_bits_retain(0x0008_0020)
         ));
+    }
+
+    #[test]
+    fn right_command_is_read_off_any_modifier_event() {
+        // Right ⌥ going down while Right ⌘ is held: Alternate + Command, plus
+        // both keys' device bits.
+        let both = CGEventFlags::from_bits_retain(0x0018_0050);
+        assert!(modifier_is_down(SECOND_MIC_KEY, both));
+        // Right ⌥ alone.
+        let option = CGEventFlags::from_bits_retain(0x0008_0040);
+        assert!(!modifier_is_down(SECOND_MIC_KEY, option));
+        // Left ⌘ is not Right ⌘.
+        let left_command = CGEventFlags::from_bits_retain(0x0010_0008);
+        assert!(!modifier_is_down(SECOND_MIC_KEY, left_command));
+    }
+
+    #[test]
+    fn right_command_picks_the_microphone_unless_a_hotkey_uses_it() {
+        let profile = |id: &str, hotkey: &str| Profile {
+            id: id.into(),
+            name: id.into(),
+            hotkey: hotkey.into(),
+            mode: speakly_engine_types::DictationMode::Hold,
+            language: "he".into(),
+            model_id: "he-turbo".into(),
+            translate: None,
+            auto_paste: true,
+            restore_clipboard: true,
+        };
+        let usual = vec![
+            profile("he", "RightOption"),
+            profile("he-en", "RightOption+Space"),
+            profile("en", "RightOption+KeyE"),
+            // The plugin path: its ⌘ is either Command key, not Right ⌘.
+            profile("plain", "Super+Alt+Space"),
+        ];
+        assert!(second_mic_key_owner(&usual).is_none());
+
+        let bare = [usual.clone(), vec![profile("cmd", "RightCommand")]].concat();
+        assert_eq!(
+            second_mic_key_owner(&bare).map(|p| p.id.as_str()),
+            Some("cmd")
+        );
+        let sided = [usual, vec![profile("cmd-e", "RightCommand+KeyE")]].concat();
+        assert_eq!(
+            second_mic_key_owner(&sided).map(|p| p.id.as_str()),
+            Some("cmd-e")
+        );
     }
 
     #[test]

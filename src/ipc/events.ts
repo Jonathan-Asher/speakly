@@ -54,6 +54,24 @@ export function onDictationPartial(cb: (e: DictationPartialEvent) => void) {
   return listen<DictationPartialEvent>("dictation://partial", (e) => cb(e.payload));
 }
 
+/** Which microphone a dictation records from: reported as it starts, and as
+ * a switch to the second microphone (Right ⌘) progresses. */
+export interface DictationMicEvent {
+  profileId: string;
+  /** The device recording right now. */
+  name: string;
+  /** null until the second microphone is asked for. */
+  second: "opening" | "live" | "failed" | null;
+  /** Why the second microphone could not be used. */
+  reason: string | null;
+  /** The second microphone's name, from settings. */
+  wanted: string | null;
+}
+
+export function onDictationMic(cb: (e: DictationMicEvent) => void) {
+  return listen<DictationMicEvent>("dictation://mic", (e) => cb(e.payload));
+}
+
 export function onDictationFinal(cb: (e: DictationFinalEvent) => void) {
   return listen<DictationFinalEvent>("dictation://final", (e) => cb(e.payload));
 }

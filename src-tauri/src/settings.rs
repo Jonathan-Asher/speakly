@@ -70,6 +70,11 @@ pub struct GeneralSettings {
     /// Empty = whatever the OS calls the default.
     #[serde(default)]
     pub mic_priority: Vec<MicChoice>,
+    /// Recorded from instead while Right ⌘ is held with a dictation hotkey —
+    /// an iPhone, say, for better sound away from the desk. `None` turns the
+    /// key into nothing.
+    #[serde(default)]
+    pub second_mic: Option<MicChoice>,
     /// Superseded by `mic_priority`. Still read so an existing single choice
     /// survives the upgrade; never written back, so it fades from the file.
     #[serde(default, skip_serializing)]
@@ -86,6 +91,7 @@ impl Default for GeneralSettings {
             launch_at_login: true,
             show_dock_icon: true,
             mic_priority: Vec::new(),
+            second_mic: None,
             mic_device: None,
             theme: Theme::System,
             sound_feedback: false,

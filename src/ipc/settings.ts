@@ -17,6 +17,8 @@ export interface AppSettings {
     show_dock_icon: boolean;
     /** Microphones to record from, best first; empty = system default. */
     mic_priority: MicChoice[];
+    /** Recorded from instead while Right ⌘ is held with a dictation hotkey. */
+    second_mic: MicChoice | null;
     theme: Theme;
     sound_feedback: boolean;
   };

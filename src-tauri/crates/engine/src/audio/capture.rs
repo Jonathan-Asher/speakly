@@ -14,12 +14,18 @@
 //! display), but it still enumerates through CoreAudio, so "is it in the
 //! device list" cannot distinguish it from a working mic. Selecting it anyway
 //! records perfect silence, so clamshell state is checked before picking.
+//!
+//! A dictation can also move to a second microphone part-way through (see
+//! [`crate::dictation`]). That one opens on a capture thread of its own, and
+//! is asked for strictly: if it cannot be reached, the open fails instead of
+//! quietly recording from some other device in its place.
 
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::ErrorKind;
 
+#[derive(Clone)]
 pub struct CaptureService {
     cmd_tx: Sender<Cmd>,
 }
@@ -27,12 +33,103 @@ pub struct CaptureService {
 enum Cmd {
     Start {
         out: Sender<Vec<f32>>,
-        /// Microphones to try, best first. Entries that are not connected are
-        /// skipped; an empty list (or none connected) uses the OS default.
-        priority: Vec<String>,
-        reply: Sender<Result<u32, String>>,
+        request: Request,
+        reply: Sender<Result<Started, String>>,
     },
     Stop,
+}
+
+/// How a capture should open.
+#[derive(Clone, Debug)]
+pub struct Request {
+    /// Microphones to try, best first. Entries that are not connected are
+    /// skipped.
+    pub priority: Vec<String>,
+    /// Fail when none of `priority` can be used, rather than recording from
+    /// the OS default. A second microphone is asked for by name, and
+    /// recording from some other device in its place would only hide that it
+    /// is missing.
+    pub strict: bool,
+    /// Where to reopen if the device disconnects mid-recording. A second
+    /// microphone falls back to the usual list, not back to itself.
+    pub failover: Vec<String>,
+    /// Rate the chunks must arrive at; `None` takes the device's own. A
+    /// second microphone has to match the rate its dictation started at.
+    pub rate: Option<u32>,
+}
+
+impl Request {
+    /// The usual microphone: the first connected entry, else the OS default.
+    pub fn usual(priority: Vec<String>) -> Self {
+        Self {
+            failover: priority.clone(),
+            priority,
+            strict: false,
+            rate: None,
+        }
+    }
+
+    /// A second microphone for a dictation already recording at `rate` from
+    /// the `usual` list.
+    pub fn second(priority: Vec<String>, usual: Vec<String>, rate: u32) -> Self {
+        Self {
+            priority,
+            strict: true,
+            failover: usual,
+            rate: Some(rate),
+        }
+    }
+}
+
+/// An open capture: the rate its chunks arrive at, and the device's name.
+#[derive(Clone, Debug)]
+pub struct Started {
+    pub rate: u32,
+    pub name: String,
+}
+
+/// What the dictation engine needs from a capture thread. A trait so the
+/// switch to a second microphone can be tested without any microphone.
+pub trait Mic: Send + Sync {
+    /// Queue an open and return at once; the outcome arrives on the returned
+    /// receiver. Commands run in the order they were queued, so a `stop` sent
+    /// after this lands after the open finishes, and closes it.
+    fn request(
+        &self,
+        out: Sender<Vec<f32>>,
+        request: Request,
+    ) -> Result<Receiver<Result<Started, String>>, String>;
+
+    fn stop(&self);
+}
+
+impl Mic for CaptureService {
+    fn request(
+        &self,
+        out: Sender<Vec<f32>>,
+        request: Request,
+    ) -> Result<Receiver<Result<Started, String>>, String> {
+        let (reply, outcome) = bounded(1);
+        self.cmd_tx
+            .send(Cmd::Start {
+                out,
+                request,
+                reply,
+            })
+            .map_err(|_| "capture thread gone".to_string())?;
+        Ok(outcome)
+    }
+
+    fn stop(&self) {
+        let _ = self.cmd_tx.send(Cmd::Stop);
+    }
+}
+
+/// Queue an open on `mic` and wait for it.
+pub fn open(mic: &dyn Mic, out: Sender<Vec<f32>>, request: Request) -> Result<Started, String> {
+    mic.request(out, request)?
+        .recv()
+        .map_err(|_| "capture thread gone".to_string())?
 }
 
 /// One selectable microphone. The id is cpal's stable device id — it survives
@@ -162,24 +259,14 @@ impl CaptureService {
     /// Open the best available input from `priority` and start streaming mono
     /// f32 chunks into `out`. Returns the sample rate those chunks are in,
     /// which stays fixed for the life of the capture even if the device is
-    /// swapped underneath. The `out` sender is dropped when capture stops,
-    /// closing the channel.
-    pub fn start(&self, out: Sender<Vec<f32>>, priority: Vec<String>) -> Result<u32, String> {
-        let (reply_tx, reply_rx) = bounded(1);
-        self.cmd_tx
-            .send(Cmd::Start {
-                out,
-                priority,
-                reply: reply_tx,
-            })
-            .map_err(|_| "capture thread gone".to_string())?;
-        reply_rx
-            .recv()
-            .map_err(|_| "capture thread gone".to_string())?
+    /// swapped underneath, and the device's name. The `out` sender is dropped
+    /// when capture stops, closing the channel.
+    pub fn start(&self, out: Sender<Vec<f32>>, priority: Vec<String>) -> Result<Started, String> {
+        open(self, out, Request::usual(priority))
     }
 
     pub fn stop(&self) {
-        let _ = self.cmd_tx.send(Cmd::Stop);
+        Mic::stop(self);
     }
 }
 
@@ -187,7 +274,8 @@ impl CaptureService {
 /// repaired without involving the caller.
 struct Session {
     out: Sender<Vec<f32>>,
-    priority: Vec<String>,
+    /// Where to reopen if the device disconnects.
+    failover: Vec<String>,
     /// Rate promised to the collector at `start`; a replacement device is
     /// converted to it rather than changing it.
     rate: u32,
@@ -217,7 +305,7 @@ fn capture_thread(cmd_rx: Receiver<Cmd>) {
     loop {
         crossbeam_channel::select! {
             recv(cmd_rx) -> cmd => match cmd {
-                Ok(Cmd::Start { out, priority, reply }) => capture.start(out, priority, reply),
+                Ok(Cmd::Start { out, request, reply }) => capture.start(out, request, reply),
                 Ok(Cmd::Stop) => capture.stop(),
                 // The service is gone, so no further command can arrive.
                 Err(_) => break,
@@ -244,23 +332,33 @@ impl Capture {
     fn start(
         &mut self,
         out: Sender<Vec<f32>>,
-        priority: Vec<String>,
-        reply: Sender<Result<u32, String>>,
+        request: Request,
+        reply: Sender<Result<Started, String>>,
     ) {
         self.generation += 1;
-        match open_stream(out.clone(), &priority, None, &self.lost_tx, self.generation) {
+        match open_stream(
+            out.clone(),
+            &request.priority,
+            request.strict,
+            request.rate,
+            &self.lost_tx,
+            self.generation,
+        ) {
             Ok(opened) => {
                 drop(self.active.replace(opened.stream));
-                let rate = opened.rate;
+                let started = Started {
+                    rate: opened.rate,
+                    name: opened.name.clone(),
+                };
                 self.session = Some(Session {
                     out,
-                    priority,
-                    rate,
+                    failover: request.failover,
+                    rate: opened.rate,
                     name: opened.name,
                     generation: self.generation,
                     swaps: 0,
                 });
-                let _ = reply.send(Ok(rate));
+                let _ = reply.send(Ok(started));
             }
             Err(e) => {
                 self.stop();
@@ -298,7 +396,8 @@ impl Capture {
         self.generation += 1;
         match open_stream(
             current.out.clone(),
-            &current.priority,
+            &current.failover,
+            false,
             Some(current.rate),
             &self.lost_tx,
             self.generation,
@@ -328,35 +427,52 @@ struct Opened {
     name: String,
 }
 
-/// First connected microphone in `priority`, else the OS default.
+/// The first entry of `priority` that is connected and usable, as an index
+/// into `connected` (id, name pairs). Kept free of CoreAudio so the selection
+/// rule is testable.
 ///
 /// The clamshell guard runs here (and therefore on failover too, which re-enters
 /// through `open_stream` → `pick`): with the lid closed the built-in microphone
 /// is hardware-disabled yet still enumerates, so it is skipped exactly like a
 /// disconnected entry and selection falls through to the next preference.
-/// A `Result` rather than an `Option` so the refusal can say WHY nothing was
-/// selectable instead of surfacing as a generic "no input device available".
-fn pick(host: &cpal::Host, priority: &[String]) -> Result<cpal::Device, String> {
+fn first_usable(
+    connected: &[(String, String)],
+    priority: &[String],
+    lid_closed: bool,
+) -> Option<usize> {
+    for want in priority {
+        let Some(i) = connected.iter().position(|(id, _)| id == want) else {
+            continue;
+        };
+        let name = &connected[i].1;
+        if !is_selectable(is_builtin_name(name), lid_closed) {
+            tracing::warn!("lid is closed — '{name}' is disabled in clamshell mode, skipping it");
+            continue;
+        }
+        return Some(i);
+    }
+    None
+}
+
+/// First connected microphone in `priority`, else (unless `strict`) the OS
+/// default. A `Result` rather than an `Option` so the refusal can say WHY
+/// nothing was selectable instead of surfacing as a generic "no input device
+/// available".
+fn pick(host: &cpal::Host, priority: &[String], strict: bool) -> Result<cpal::Device, String> {
     let clamshell = lid_closed();
     let connected: Vec<cpal::Device> = host
         .input_devices()
         .map_err(|e| format!("enumerate input devices: {e}"))?
         .collect();
-    for want in priority {
-        if let Some(device) = connected
-            .iter()
-            .find(|d| d.id().is_ok_and(|id| id.to_string() == *want))
-        {
-            if let Some(name) = describe(device).map(|d| d.name) {
-                if !is_selectable(is_builtin_name(&name), clamshell) {
-                    tracing::warn!(
-                        "lid is closed — '{name}' is disabled in clamshell mode, skipping it"
-                    );
-                    continue;
-                }
-            }
-            return Ok(device.clone());
-        }
+    let described: Vec<(String, String)> = connected
+        .iter()
+        .map(|d| describe(d).map(|d| (d.id, d.name)).unwrap_or_default())
+        .collect();
+    if let Some(i) = first_usable(&described, priority, clamshell) {
+        return Ok(connected[i].clone());
+    }
+    if strict {
+        return Err("it is not connected".into());
     }
     if !priority.is_empty() {
         // Unplugged headset with nothing else on the list still connected:
@@ -384,20 +500,21 @@ fn pick(host: &cpal::Host, priority: &[String]) -> Result<cpal::Device, String> 
 fn open_stream(
     out: Sender<Vec<f32>>,
     priority: &[String],
+    strict: bool,
     lock_rate: Option<u32>,
     lost_tx: &Sender<u64>,
     generation: u64,
 ) -> Result<Opened, String> {
     let host = cpal::default_host();
-    let device = pick(&host, priority)?;
+    let device = pick(&host, priority, strict)?;
     let name = describe(&device).map(|d| d.name).unwrap_or_default();
 
     let mut supported = device
         .default_input_config()
         .map_err(|e| format!("input config: {e}"))?;
-    // On a mid-recording swap the collector was already told a rate, so open
-    // the replacement at that rate when it supports it — cheaper and cleaner
-    // than converting.
+    // On a mid-recording swap, or a second microphone joining a dictation,
+    // the collector was already told a rate, so open at that rate when the
+    // device supports it — cheaper and cleaner than converting.
     if let Some(rate) = lock_rate {
         if supported.sample_rate() != rate {
             if let Some(matched) = device.supported_input_configs().ok().and_then(|configs| {
@@ -572,6 +689,64 @@ mod tests {
         // A value we do not recognize is not a yes.
         let weird = "      \"AppleClamshellState\" = 12\n";
         assert_eq!(clamshell_from_ioreg(weird), None);
+    }
+
+    #[test]
+    fn the_first_connected_entry_wins_and_a_closed_lid_skips_the_builtin() {
+        use super::first_usable;
+        let devices: Vec<(String, String)> = [
+            ("builtin", "MacBook Pro Microphone"),
+            ("phone", "Jonathan’s iPhone Microphone"),
+        ]
+        .iter()
+        .map(|(id, name)| (id.to_string(), name.to_string()))
+        .collect();
+        let wants = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+
+        // Order is the user's, not the device list's.
+        assert_eq!(
+            first_usable(&devices, &wants(&["phone", "builtin"]), false),
+            Some(1)
+        );
+        assert_eq!(
+            first_usable(&devices, &wants(&["builtin", "phone"]), false),
+            Some(0)
+        );
+        // Entries that are not connected are passed over.
+        assert_eq!(
+            first_usable(&devices, &wants(&["dji", "phone"]), false),
+            Some(1)
+        );
+        // A closed lid passes over the built-in and keeps looking.
+        assert_eq!(
+            first_usable(&devices, &wants(&["builtin", "phone"]), true),
+            Some(1)
+        );
+        assert_eq!(first_usable(&devices, &wants(&["builtin"]), true), None);
+        // Nothing usable, or nothing asked for: no pick. The caller then falls
+        // back to the OS default — or, for a second microphone, fails.
+        assert_eq!(first_usable(&devices, &wants(&["dji"]), false), None);
+        assert_eq!(first_usable(&devices, &[], false), None);
+    }
+
+    #[test]
+    fn a_second_microphone_is_strict_and_falls_back_to_the_usual_list() {
+        use super::Request;
+        let usual = Request::usual(vec!["builtin".into()]);
+        assert!(
+            !usual.strict,
+            "the usual microphone may fall back to the OS default"
+        );
+        assert_eq!(usual.failover, vec!["builtin".to_string()]);
+        assert_eq!(usual.rate, None);
+
+        let second = Request::second(vec!["phone".into()], vec!["builtin".into()], 48_000);
+        assert!(
+            second.strict,
+            "a missing second microphone must fail, not substitute"
+        );
+        assert_eq!(second.failover, vec!["builtin".to_string()]);
+        assert_eq!(second.rate, Some(48_000));
     }
 
     #[test]

@@ -1,12 +1,16 @@
 import { useEffect } from "react";
 import { strings } from "../../lib/strings";
-import type { DictationPhase } from "../../ipc/events";
+import type { DictationMicEvent, DictationPhase } from "../../ipc/events";
 import { attachDictationEvents, useDictationStore } from "../../stores/dictation";
 
 declare global {
   interface Window {
     /** Set by the app when it rebuilds this window mid-dictation. */
-    __SPEAKLY_HUD_STATE__?: { phase: DictationPhase; profileId: string } | null;
+    __SPEAKLY_HUD_STATE__?: {
+      phase: DictationPhase;
+      profileId: string;
+      mic?: DictationMicEvent | null;
+    } | null;
   }
 }
 
@@ -19,13 +23,23 @@ export function HudPill() {
     // A rebuilt pill missed the state event that showed it; start from the
     // state the app handed over instead of idle.
     const seed = window.__SPEAKLY_HUD_STATE__;
-    if (seed) useDictationStore.setState({ phase: seed.phase, profileId: seed.profileId });
+    if (seed) {
+      useDictationStore.setState({
+        phase: seed.phase,
+        profileId: seed.profileId,
+        mic: seed.mic ?? null,
+      });
+    }
     attachDictationEvents();
   }, []);
   const phase = useDictationStore((s) => s.phase);
   const warning = useDictationStore((s) => s.warning);
   const partial = useDictationStore((s) => s.partial);
+  const mic = useDictationStore((s) => s.mic);
   const hasPartial = !!partial && (partial.committed !== "" || partial.volatile !== "");
+  // Shown once Right ⌘ asked for the second microphone, and only while
+  // listening — the one moment it matters which microphone is on.
+  const switching = phase === "listening" && mic?.second ? mic : null;
 
   return (
     <div className="flex h-screen items-end justify-center bg-transparent pb-1">
@@ -39,7 +53,10 @@ export function HudPill() {
             {hasPartial ? (
               // dir=auto + flex-end keeps the *end* of the transcript visible
               // for both LTR and RTL text as it grows.
-              <div dir="auto" className="flex max-w-[400px] justify-end overflow-hidden">
+              <div
+                dir="auto"
+                className={`flex ${switching ? "max-w-[250px]" : "max-w-[400px]"} justify-end overflow-hidden`}
+              >
                 <span
                   className="text-sm font-medium whitespace-nowrap"
                   style={{ unicodeBidi: "plaintext" }}
@@ -54,9 +71,12 @@ export function HudPill() {
             ) : (
               <span className="text-sm font-medium">
                 {strings.hud.listening}
-                <span className="ms-2 text-xs font-normal text-neutral-500">esc cancels</span>
+                {!switching && (
+                  <span className="ms-2 text-xs font-normal text-neutral-500">esc cancels</span>
+                )}
               </span>
             )}
+            {switching && <SecondMicTag mic={switching} />}
           </>
         )}
         {(phase === "transcribing" || phase === "pasting") && (
@@ -107,4 +127,25 @@ export function HudPill() {
       </div>
     </div>
   );
+}
+
+/** Where the switch to the second microphone stands: opening, recording
+ * from it, or unreachable — so it is plain which microphone is on. */
+function SecondMicTag({ mic }: { mic: DictationMicEvent }) {
+  const base = "max-w-[150px] shrink-0 truncate rounded-full px-2 py-0.5 text-xs font-medium";
+  if (mic.second === "live") {
+    return (
+      <span className={`${base} bg-emerald-500/15 text-emerald-300`}>{shortMicName(mic.name)}</span>
+    );
+  }
+  const wanted = shortMicName(mic.wanted ?? "Second microphone");
+  if (mic.second === "failed") {
+    return <span className={`${base} bg-amber-500/15 text-amber-300`}>{wanted} unavailable</span>;
+  }
+  return <span className={`${base} animate-pulse bg-white/10 text-neutral-300`}>{wanted}…</span>;
+}
+
+/** "Jonathan’s iPhone Microphone" is "Jonathan’s iPhone" in the pill. */
+function shortMicName(name: string) {
+  return name.replace(/\s+microphone$/i, "");
 }
