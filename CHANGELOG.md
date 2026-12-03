@@ -1,3 +1,10 @@
+# [2.11.0](https://github.com/Jonathan-Asher/speakly/compare/v2.10.1...v2.11.0) (2026-12-03)
+
+
+### Features
+
+* record from a second microphone while Right ⌘ is held ([ed54ea0](https://github.com/Jonathan-Asher/speakly/commit/ed54ea03034179a49aa96583af355ff264e0e9d5))
+
 ## [2.10.1](https://github.com/Jonathan-Asher/speakly/compare/v2.10.0...v2.10.1) (2026-09-30)
 
 
