@@ -831,8 +831,9 @@ mod tests {
 }
 
 /// The switch to a second microphone, driven against capture threads that have
-/// no microphone behind them: each opens after a set delay (or fails), then
-/// feeds chunks of one fixed value, so the recording shows whose audio got in.
+/// no microphone behind them. Each feeds chunks of one fixed value, so the
+/// recording shows whose audio got in, and the tests decide exactly when an
+/// open finishes rather than racing timers — CI machines run late.
 #[cfg(test)]
 mod second_mic_tests {
     use super::*;
@@ -847,10 +848,23 @@ mod second_mic_tests {
         Stop,
     }
 
+    /// How a fake microphone's opens go.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Open {
+        /// At once.
+        Now,
+        /// Each one fails.
+        Fails,
+        /// Each one waits for `release`, so the test chooses when it finishes.
+        Held,
+    }
+
     /// A stand-in capture thread. Like the real one it runs commands in the
     /// order they were queued, so a stop sent during a slow open waits for it.
     struct FakeMic {
         cmd: Sender<FakeCmd>,
+        release: Sender<()>,
+        /// Opens begun, finished or not.
         opens: Arc<AtomicU64>,
         /// Stops that closed a live microphone.
         closes: Arc<AtomicU64>,
@@ -858,8 +872,9 @@ mod second_mic_tests {
     }
 
     impl FakeMic {
-        fn new(name: &'static str, level: f32, delay_ms: u64, fails: bool) -> Arc<Self> {
+        fn new(name: &'static str, level: f32, open: Open) -> Arc<Self> {
             let (cmd, commands) = unbounded::<FakeCmd>();
+            let (release, released) = unbounded::<()>();
             let opens = Arc::new(AtomicU64::new(0));
             let closes = Arc::new(AtomicU64::new(0));
             let feeding = Arc::new(AtomicBool::new(false));
@@ -875,11 +890,13 @@ mod second_mic_tests {
                     match cmd {
                         FakeCmd::Start { out, reply } => {
                             thread_opens.fetch_add(1, Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_millis(delay_ms));
+                            if open == Open::Held {
+                                let _ = released.recv();
+                            }
                             if let Some(stop) = live.take() {
                                 stop.store(true, Ordering::SeqCst);
                             }
-                            if fails {
+                            if open == Open::Fails {
                                 thread_feeding.store(false, Ordering::SeqCst);
                                 let _ = reply.send(Err("it is not connected".into()));
                                 continue;
@@ -913,10 +930,16 @@ mod second_mic_tests {
             });
             Arc::new(Self {
                 cmd,
+                release,
                 opens,
                 closes,
                 feeding,
             })
+        }
+
+        /// Let one held open finish.
+        fn release(&self) {
+            let _ = self.release.send(());
         }
 
         fn opens(&self) -> u64 {
@@ -1020,7 +1043,7 @@ mod second_mic_tests {
     }
 
     fn wait_until(what: &str, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !done() {
             assert!(Instant::now() < deadline, "timed out waiting until {what}");
             sleep(5);
@@ -1039,21 +1062,30 @@ mod second_mic_tests {
         runs
     }
 
+    /// Wait until the running dictation has recorded more than it has now.
+    fn wait_for_more_audio(engine: &DictationEngine) {
+        let before = engine.recorded().len();
+        wait_until("more audio arrives", || engine.recorded().len() > before);
+    }
+
     #[test]
     fn the_second_microphone_takes_over_and_nothing_is_lost() {
-        let usual = FakeMic::new(USUAL, 1.0, 0, false);
-        let second = FakeMic::new(PHONE, 2.0, 150, false);
+        let usual = FakeMic::new(USUAL, 1.0, Open::Now);
+        let second = FakeMic::new(PHONE, 2.0, Open::Held);
         let events = Arc::new(Events::default());
         let engine = engine(&usual, &second, &events);
 
         engine.start(spec());
-        sleep(30);
         engine.use_second_mic(phone());
+        wait_until("the second microphone starts opening", || {
+            second.opens() == 1
+        });
         // The usual microphone keeps recording while the second one opens.
-        sleep(60);
+        wait_for_more_audio(&engine);
         assert_eq!(sources(&engine.recorded()), vec![1.0]);
         assert_eq!(events.states(), vec![SecondMic::Opening]);
 
+        second.release();
         wait_until("the second microphone takes over", || {
             events.states() == vec![SecondMic::Opening, SecondMic::Live]
         });
@@ -1066,7 +1098,7 @@ mod second_mic_tests {
             sources(&engine.recorded()) == vec![1.0, 2.0]
         });
         wait_until("the usual microphone closes", || !usual.feeding());
-        sleep(40);
+        wait_for_more_audio(&engine);
         assert_eq!(
             sources(&engine.recorded()),
             vec![1.0, 2.0],
@@ -1081,8 +1113,8 @@ mod second_mic_tests {
 
     #[test]
     fn a_second_microphone_that_cannot_open_leaves_the_dictation_alone() {
-        let usual = FakeMic::new(USUAL, 1.0, 0, false);
-        let second = FakeMic::new(PHONE, 2.0, 50, true);
+        let usual = FakeMic::new(USUAL, 1.0, Open::Now);
+        let second = FakeMic::new(PHONE, 2.0, Open::Fails);
         let events = Arc::new(Events::default());
         let engine = engine(&usual, &second, &events);
 
@@ -1100,33 +1132,27 @@ mod second_mic_tests {
             "the dictation is still on the usual microphone, and says why"
         );
 
-        let before = engine.recorded().len();
-        sleep(40);
-        let recording = engine.recorded();
-        assert!(
-            recording.len() > before,
-            "the usual microphone kept recording"
-        );
-        assert_eq!(sources(&recording), vec![1.0]);
+        wait_for_more_audio(&engine);
+        assert_eq!(sources(&engine.recorded()), vec![1.0]);
         assert!(usual.feeding());
         engine.cancel();
     }
 
     #[test]
     fn asking_again_opens_the_second_microphone_once() {
-        let usual = FakeMic::new(USUAL, 1.0, 0, false);
-        let second = FakeMic::new(PHONE, 2.0, 50, false);
+        let usual = FakeMic::new(USUAL, 1.0, Open::Now);
+        let second = FakeMic::new(PHONE, 2.0, Open::Held);
         let events = Arc::new(Events::default());
         let engine = engine(&usual, &second, &events);
 
         engine.start(spec());
         engine.use_second_mic(phone());
         engine.use_second_mic(phone());
+        second.release();
         wait_until("the second microphone takes over", || {
             events.states().contains(&SecondMic::Live)
         });
         engine.use_second_mic(phone());
-        sleep(80);
         assert_eq!(second.opens(), 1);
         assert_eq!(events.states(), vec![SecondMic::Opening, SecondMic::Live]);
         engine.cancel();
@@ -1134,19 +1160,23 @@ mod second_mic_tests {
 
     #[test]
     fn a_dictation_that_ends_while_the_second_microphone_opens_closes_it() {
-        let usual = FakeMic::new(USUAL, 1.0, 0, false);
-        let second = FakeMic::new(PHONE, 2.0, 200, false);
+        let usual = FakeMic::new(USUAL, 1.0, Open::Now);
+        let second = FakeMic::new(PHONE, 2.0, Open::Held);
         let events = Arc::new(Events::default());
         let engine = engine(&usual, &second, &events);
 
         engine.start(spec());
         engine.use_second_mic(phone());
-        sleep(30);
+        wait_until("the second microphone starts opening", || {
+            second.opens() == 1
+        });
         engine.cancel();
-        // The stop queued by cancel runs once the slow open finishes, and
-        // closes the microphone it opened.
+        // The open finishes after the dictation ended. The stop cancel queued
+        // runs right after it and closes the microphone it opened.
+        second.release();
         wait_until("the late open is closed again", || second.closes() == 1);
         assert!(!second.feeding());
+        // Room for the handover thread to (wrongly) act, were it going to.
         sleep(50);
         assert_eq!(
             events.states(),
@@ -1158,8 +1188,8 @@ mod second_mic_tests {
 
     #[test]
     fn asking_before_the_usual_microphone_is_open_switches_once_it_is() {
-        let usual = FakeMic::new(USUAL, 1.0, 100, false);
-        let second = FakeMic::new(PHONE, 2.0, 50, false);
+        let usual = FakeMic::new(USUAL, 1.0, Open::Held);
+        let second = FakeMic::new(PHONE, 2.0, Open::Now);
         let events = Arc::new(Events::default());
         let engine = engine(&usual, &second, &events);
 
@@ -1167,13 +1197,14 @@ mod second_mic_tests {
             let engine = Arc::clone(&engine);
             std::thread::spawn(move || engine.start(spec()))
         };
-        wait_until("the dictation is starting", || engine.is_active());
+        wait_until("the usual microphone starts opening", || usual.opens() == 1);
         engine.use_second_mic(phone());
         assert_eq!(
             second.opens(),
             0,
             "nothing opens before the usual microphone"
         );
+        usual.release();
         starter.join().unwrap();
 
         wait_until("the second microphone takes over", || {
@@ -1187,23 +1218,28 @@ mod second_mic_tests {
 
     #[test]
     fn a_late_second_microphone_leaves_the_next_dictation_alone() {
-        let usual = FakeMic::new(USUAL, 1.0, 0, false);
-        // Slow enough that the first dictation is over before it opens.
-        let second = FakeMic::new(PHONE, 2.0, 250, false);
+        let usual = FakeMic::new(USUAL, 1.0, Open::Now);
+        let second = FakeMic::new(PHONE, 2.0, Open::Held);
         let events = Arc::new(Events::default());
         let engine = engine(&usual, &second, &events);
 
+        // The first dictation asks for the second microphone and is over
+        // before it opens.
         engine.start(spec());
         engine.use_second_mic(phone());
-        sleep(30);
+        wait_until("its open starts", || second.opens() == 1);
         engine.cancel();
 
+        // The next dictation asks too; its open queues behind the first one's.
         engine.start(spec());
-        sleep(20);
         engine.use_second_mic(phone());
-        // The first dictation's open completes around 250 ms and must not
-        // switch this one; this one's own open is queued behind it.
-        sleep(350);
+        second.release();
+        wait_until("the first dictation's late open is closed", || {
+            second.closes() == 1
+        });
+        wait_until("this dictation's own open starts", || second.opens() == 2);
+        // Room for the first dictation's handover thread to (wrongly) act.
+        sleep(50);
         assert_eq!(sources(&engine.recorded()), vec![1.0]);
         assert!(
             usual.feeding(),
@@ -1214,6 +1250,7 @@ mod second_mic_tests {
             vec![SecondMic::Opening, SecondMic::Opening]
         );
 
+        second.release();
         wait_until("this dictation's second microphone takes over", || {
             events.states().last() == Some(&SecondMic::Live)
         });
