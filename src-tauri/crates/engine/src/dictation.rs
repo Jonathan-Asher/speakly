@@ -71,8 +71,16 @@ struct Active {
     /// The usual microphone's audio counts while this is set. It clears the
     /// moment a second microphone takes over.
     usual_open: Arc<AtomicBool>,
-    /// A second microphone was asked for. Once per dictation.
-    second_asked: bool,
+    /// Where a switch to the second microphone stands; `None` until one is
+    /// asked for, which happens at most once per dictation.
+    second: Option<SecondMic>,
+}
+
+/// Which of a dictation's captures reported a device switch.
+#[derive(Clone, Copy)]
+enum Leg {
+    Usual,
+    Second,
 }
 
 /// What arrived while a session's microphone was still opening, to be applied
@@ -224,11 +232,13 @@ impl DictationEngine {
             *self.pending.lock().unwrap() = Pending::default();
         }
 
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = unbounded::<Vec<f32>>();
+        let (switch_tx, switches) = unbounded::<String>();
         let opened = capture::open(
             &*self.capture,
             tx,
-            Request::usual(spec.mic_priority.clone()),
+            Request::usual(spec.mic_priority.clone()).reporting_switches(switch_tx),
         );
         let opened = match opened {
             Ok(opened) => opened,
@@ -291,7 +301,7 @@ impl DictationEngine {
         });
         // Re-acquire only now that the device is open and everything is built.
         *self.active.lock().unwrap() = Some(Active {
-            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            id,
             spec,
             buffer,
             sample_rate,
@@ -301,9 +311,10 @@ impl DictationEngine {
             ticker: Some(ticker),
             mic: opened.name,
             usual_open,
-            second_asked: false,
+            second: None,
         });
         *self.starting.lock().unwrap() = None;
+        self.watch_switches(id, Leg::Usual, switches);
 
         // Honour whatever landed while the microphone was opening, in the
         // order it would have taken effect.
@@ -340,12 +351,13 @@ impl DictationEngine {
             }
             return;
         };
-        if session.second_asked {
+        if session.second.is_some() {
             return;
         }
-        session.second_asked = true;
+        session.second = Some(SecondMic::Opening);
 
         let (tx, rx) = unbounded::<Vec<f32>>();
+        let (switch_tx, switches) = unbounded::<String>();
         let second_open = Arc::new(AtomicBool::new(false));
         spawn_collector(rx, Arc::clone(&session.buffer), Arc::clone(&second_open));
         let (profile_id, usual) = {
@@ -355,9 +367,13 @@ impl DictationEngine {
         // Queued while holding `active`: `stop` and `cancel` take that lock
         // before queuing their own stop for the second microphone, so it always
         // lands after this open, and closes it even if the dictation ends first.
-        let reply = self
-            .second
-            .request(tx, Request::second(priority, usual, session.sample_rate));
+        let reply = self.second.request(
+            tx,
+            Request::second(priority, usual, session.sample_rate).reporting_switches(switch_tx),
+        );
+        if let Err(e) = &reply {
+            session.second = Some(SecondMic::Failed(e.clone()));
+        }
         let id = session.id;
         let usual_name = session.mic.clone();
         drop(guard);
@@ -381,6 +397,7 @@ impl DictationEngine {
             name: usual_name,
             second: Some(SecondMic::Opening),
         });
+        self.watch_switches(id, Leg::Second, switches);
 
         let active = Arc::clone(&self.active);
         let capture = Arc::clone(&self.capture);
@@ -412,6 +429,7 @@ impl DictationEngine {
                             asked.elapsed().as_millis()
                         );
                         session.mic = opened.name.clone();
+                        session.second = Some(SecondMic::Live);
                         EngineEvent::Microphone {
                             profile_id,
                             name: opened.name,
@@ -424,6 +442,7 @@ impl DictationEngine {
                             asked.elapsed().as_millis(),
                             session.mic
                         );
+                        session.second = Some(SecondMic::Failed(e.clone()));
                         EngineEvent::Microphone {
                             profile_id,
                             name: session.mic.clone(),
@@ -435,6 +454,43 @@ impl DictationEngine {
                 sink.emit(event);
             })
             .expect("spawn second microphone");
+    }
+
+    /// Tell the UI when a disconnect moves dictation `id` onto another device,
+    /// so the microphone it shows is always the one recording. Ends when that
+    /// capture stops and drops its end of `switches`.
+    fn watch_switches(&self, id: u64, leg: Leg, switches: Receiver<String>) {
+        let active = Arc::clone(&self.active);
+        let sink = Arc::clone(&self.sink);
+        std::thread::Builder::new()
+            .name("speakly-mic-switches".into())
+            .spawn(move || {
+                while let Ok(name) = switches.recv() {
+                    let mut guard = active.lock().unwrap();
+                    let Some(session) = guard.as_mut().filter(|a| a.id == id) else {
+                        return;
+                    };
+                    match leg {
+                        // Handed over already: the usual microphone is closed.
+                        Leg::Usual if !session.usual_open.load(Ordering::SeqCst) => continue,
+                        Leg::Usual => {}
+                        // The second microphone dropped out, and its capture
+                        // fell back to the usual list.
+                        Leg::Second => {
+                            session.second = Some(SecondMic::Failed("it disconnected".into()))
+                        }
+                    }
+                    session.mic = name.clone();
+                    let event = EngineEvent::Microphone {
+                        profile_id: session.spec.lock().unwrap().profile_id.clone(),
+                        name,
+                        second: session.second.clone(),
+                    };
+                    drop(guard);
+                    sink.emit(event);
+                }
+            })
+            .expect("spawn microphone switch watcher");
     }
 
     /// The audio recorded so far in the running dictation.
@@ -456,7 +512,7 @@ impl DictationEngine {
             return;
         };
         self.capture.stop();
-        if active.second_asked {
+        if active.second.is_some() {
             self.second.stop();
         }
         signal_ticker(&active);
@@ -475,7 +531,7 @@ impl DictationEngine {
             return;
         };
         self.capture.stop();
-        if active.second_asked {
+        if active.second.is_some() {
             self.second.stop();
         }
         signal_ticker(&active);
@@ -864,6 +920,8 @@ mod second_mic_tests {
     struct FakeMic {
         cmd: Sender<FakeCmd>,
         release: Sender<()>,
+        /// Where the latest open asked for device switches to be reported.
+        switches: Mutex<Option<Sender<String>>>,
         /// Opens begun, finished or not.
         opens: Arc<AtomicU64>,
         /// Stops that closed a live microphone.
@@ -931,6 +989,7 @@ mod second_mic_tests {
             Arc::new(Self {
                 cmd,
                 release,
+                switches: Mutex::new(None),
                 opens,
                 closes,
                 feeding,
@@ -940,6 +999,13 @@ mod second_mic_tests {
         /// Let one held open finish.
         fn release(&self) {
             let _ = self.release.send(());
+        }
+
+        /// Act out the device disconnecting and the capture moving to `to`.
+        fn fail_over(&self, to: &str) {
+            if let Some(tx) = self.switches.lock().unwrap().as_ref() {
+                let _ = tx.send(to.into());
+            }
         }
 
         fn opens(&self) -> u64 {
@@ -959,8 +1025,9 @@ mod second_mic_tests {
         fn request(
             &self,
             out: Sender<Vec<f32>>,
-            _request: Request,
+            request: Request,
         ) -> Result<Receiver<Result<Started, String>>, String> {
+            *self.switches.lock().unwrap() = request.on_switch;
             let (reply, outcome) = bounded(1);
             self.cmd
                 .send(FakeCmd::Start { out, reply })
@@ -1003,6 +1070,16 @@ mod second_mic_tests {
 
         fn states(&self) -> Vec<SecondMic> {
             self.second().into_iter().map(|(_, state)| state).collect()
+        }
+
+        /// The latest microphone report: the device named, and the switch.
+        fn last_mic(&self) -> Option<(String, Option<SecondMic>)> {
+            self.0.lock().unwrap().iter().rev().find_map(|e| match e {
+                EngineEvent::Microphone { name, second, .. } => {
+                    Some((name.clone(), second.clone()))
+                }
+                _ => None,
+            })
         }
     }
 
@@ -1262,5 +1339,58 @@ mod second_mic_tests {
         wait_until("everything closes", || {
             !second.feeding() && !usual.feeding()
         });
+    }
+
+    #[test]
+    fn a_microphone_that_drops_out_is_reported_by_its_replacement() {
+        const AIRPODS: &str = "Jonathan’s AirPods Pro";
+        let usual = FakeMic::new(AIRPODS, 1.0, Open::Now);
+        let second = FakeMic::new(PHONE, 2.0, Open::Held);
+        let events = Arc::new(Events::default());
+        let engine = engine(&usual, &second, &events);
+
+        engine.start(spec());
+        assert_eq!(events.last_mic(), Some((AIRPODS.into(), None)));
+        // The headset drops off Bluetooth; the capture moves down the list.
+        usual.fail_over(USUAL);
+        wait_until("the replacement is reported", || {
+            events.last_mic() == Some((USUAL.into(), None))
+        });
+
+        engine.use_second_mic(phone());
+        assert_eq!(
+            events.last_mic(),
+            Some((USUAL.into(), Some(SecondMic::Opening))),
+            "the switch starts from the microphone actually recording"
+        );
+        second.release();
+        wait_until("the second microphone takes over", || {
+            events.last_mic() == Some((PHONE.into(), Some(SecondMic::Live)))
+        });
+        // A late report from the closed usual microphone changes nothing.
+        usual.fail_over(AIRPODS);
+        // The iPhone drops out; its capture falls back to the usual list.
+        second.fail_over(USUAL);
+        wait_until("the fallback is reported", || {
+            events.last_mic()
+                == Some((
+                    USUAL.into(),
+                    Some(SecondMic::Failed("it disconnected".into())),
+                ))
+        });
+        // Room for the late report to be (wrongly) passed on, were it going to.
+        sleep(50);
+        let named_airpods = events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, EngineEvent::Microphone { name, .. } if name == AIRPODS))
+            .count();
+        assert_eq!(
+            named_airpods, 1,
+            "only the start named the headset; the closed microphone's late report is ignored"
+        );
+        engine.cancel();
     }
 }

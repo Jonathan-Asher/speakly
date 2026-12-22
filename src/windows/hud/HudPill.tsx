@@ -37,9 +37,8 @@ export function HudPill() {
   const partial = useDictationStore((s) => s.partial);
   const mic = useDictationStore((s) => s.mic);
   const hasPartial = !!partial && (partial.committed !== "" || partial.volatile !== "");
-  // Shown once Right ⌘ asked for the second microphone, and only while
-  // listening — the one moment it matters which microphone is on.
-  const switching = phase === "listening" && mic?.second ? mic : null;
+  // Only while listening: the one moment it matters which microphone is on.
+  const recordingFrom = phase === "listening" ? mic : null;
 
   return (
     <div className="flex h-screen items-end justify-center bg-transparent pb-1">
@@ -55,7 +54,7 @@ export function HudPill() {
               // for both LTR and RTL text as it grows.
               <div
                 dir="auto"
-                className={`flex ${switching ? "max-w-[250px]" : "max-w-[400px]"} justify-end overflow-hidden`}
+                className={`flex ${recordingFrom ? "max-w-[250px]" : "max-w-[400px]"} justify-end overflow-hidden`}
               >
                 <span
                   className="text-sm font-medium whitespace-nowrap"
@@ -71,12 +70,10 @@ export function HudPill() {
             ) : (
               <span className="text-sm font-medium">
                 {strings.hud.listening}
-                {!switching && (
-                  <span className="ms-2 text-xs font-normal text-neutral-500">esc cancels</span>
-                )}
+                <span className="ms-2 text-xs font-normal text-neutral-500">esc cancels</span>
               </span>
             )}
-            {switching && <SecondMicTag mic={switching} />}
+            {recordingFrom && <MicHint mic={recordingFrom} />}
           </>
         )}
         {(phase === "transcribing" || phase === "pasting") && (
@@ -129,23 +126,51 @@ export function HudPill() {
   );
 }
 
-/** Where the switch to the second microphone stands: opening, recording
- * from it, or unreachable — so it is plain which microphone is on. */
-function SecondMicTag({ mic }: { mic: DictationMicEvent }) {
-  const base = "max-w-[150px] shrink-0 truncate rounded-full px-2 py-0.5 text-xs font-medium";
-  if (mic.second === "live") {
-    return (
-      <span className={`${base} bg-emerald-500/15 text-emerald-300`}>{shortMicName(mic.name)}</span>
-    );
-  }
+/** The microphone recording, in small print. Once Right ⌘ asked for the
+ * second one it becomes a tag: grey while it opens, green once it records,
+ * amber when it could not be used. */
+function MicHint({ mic }: { mic: DictationMicEvent }) {
   const wanted = shortMicName(mic.wanted ?? "Second microphone");
-  if (mic.second === "failed") {
-    return <span className={`${base} bg-amber-500/15 text-amber-300`}>{wanted} unavailable</span>;
-  }
-  return <span className={`${base} animate-pulse bg-white/10 text-neutral-300`}>{wanted}…</span>;
+  // The status sits outside the part that truncates: a long device name may
+  // be cut short, but "unavailable" must never be — cut, it reads the same
+  // as the still-opening state.
+  const [look, name, status] =
+    mic.second === null
+      ? ["font-normal text-neutral-400", shortMicName(mic.name), ""]
+      : mic.second === "live"
+        ? ["rounded-full bg-emerald-500/15 px-2 py-0.5 text-emerald-300", shortMicName(mic.name), ""]
+        : mic.second === "failed"
+          ? ["rounded-full bg-amber-500/15 px-2 py-0.5 text-amber-300", wanted, "unavailable"]
+          : ["animate-pulse rounded-full bg-white/10 px-2 py-0.5 text-neutral-300", `${wanted}…`, ""];
+  return (
+    <span className={`flex max-w-[150px] shrink-0 items-center gap-1 text-xs font-medium ${look}`}>
+      <MicIcon />
+      <span className="truncate">{name}</span>
+      {status && <span className="shrink-0">{status}</span>}
+    </span>
+  );
 }
 
-/** "Jonathan’s iPhone Microphone" is "Jonathan’s iPhone" in the pill. */
+function MicIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      aria-hidden
+      className="size-3 shrink-0"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+    >
+      <rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" />
+      <path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2" />
+    </svg>
+  );
+}
+
+/** "Jonathan’s iPhone Microphone" is "iPhone" in the pill: the owner and the
+ * word "Microphone" only take room from what tells the devices apart. */
 function shortMicName(name: string) {
-  return name.replace(/\s+microphone$/i, "");
+  const short = name.replace(/\s+microphone$/i, "").replace(/^\S+['’]s\s+/, "");
+  return short || name;
 }

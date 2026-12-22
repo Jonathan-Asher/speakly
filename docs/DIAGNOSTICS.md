@@ -122,9 +122,13 @@ seconds, then fails) costs nothing but the switch.
 
 None of these lines appearing means Right ⌘ never reached Speakly: it needs
 the Accessibility permission, and it is not a microphone key when a profile's
-own hotkey uses Right ⌘ (Settings says so under the picker). The pill shows the
-switch too: a grey tag while the second microphone opens, its name once it
-records, and "… unavailable" when it could not be used.
+own hotkey uses Right ⌘ (Settings says so under the picker).
+
+While listening, the pill names the microphone recording in small grey print,
+updated if a disconnect moves the dictation onto another device. Once Right ⌘
+asks for the second microphone that becomes a tag: grey while it opens, green
+with its name once it records, and amber "… unavailable" when it could not be
+used or dropped out mid-dictation.
 
 ## The recording indicator
 
