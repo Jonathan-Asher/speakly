@@ -56,6 +56,9 @@ pub struct Request {
     /// Rate the chunks must arrive at; `None` takes the device's own. A
     /// second microphone has to match the rate its dictation started at.
     pub rate: Option<u32>,
+    /// Told the new device's name whenever a disconnect moves the capture
+    /// onto another one, so whatever shows the microphone stays truthful.
+    pub on_switch: Option<Sender<String>>,
 }
 
 impl Request {
@@ -66,6 +69,7 @@ impl Request {
             priority,
             strict: false,
             rate: None,
+            on_switch: None,
         }
     }
 
@@ -77,6 +81,15 @@ impl Request {
             strict: true,
             failover: usual,
             rate: Some(rate),
+            on_switch: None,
+        }
+    }
+
+    /// Report device switches on `tx`; see `on_switch`.
+    pub fn reporting_switches(self, tx: Sender<String>) -> Self {
+        Self {
+            on_switch: Some(tx),
+            ..self
         }
     }
 }
@@ -276,6 +289,7 @@ struct Session {
     out: Sender<Vec<f32>>,
     /// Where to reopen if the device disconnects.
     failover: Vec<String>,
+    on_switch: Option<Sender<String>>,
     /// Rate promised to the collector at `start`; a replacement device is
     /// converted to it rather than changing it.
     rate: u32,
@@ -353,6 +367,7 @@ impl Capture {
                 self.session = Some(Session {
                     out,
                     failover: request.failover,
+                    on_switch: request.on_switch,
                     rate: opened.rate,
                     name: opened.name,
                     generation: self.generation,
@@ -409,6 +424,9 @@ impl Capture {
                     opened.name
                 );
                 self.active = Some(opened.stream);
+                if let Some(tx) = &current.on_switch {
+                    let _ = tx.send(opened.name.clone());
+                }
                 current.name = opened.name;
                 current.generation = self.generation;
             }
