@@ -1,3 +1,10 @@
+# [2.12.0](https://github.com/Jonathan-Asher/speakly/compare/v2.11.0...v2.12.0) (2026-12-22)
+
+
+### Features
+
+* show in the pill which microphone is recording ([1e87610](https://github.com/Jonathan-Asher/speakly/commit/1e87610598f4b0598393ba5b5ede2ee6e697821f))
+
 # [2.11.0](https://github.com/Jonathan-Asher/speakly/compare/v2.10.1...v2.11.0) (2026-12-03)
 
 
